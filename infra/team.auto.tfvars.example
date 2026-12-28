@@ -1,0 +1,10 @@
+# ParcelPoint training environment
+
+resource_group_name = "RG-Birlasoft38"
+location            = "centralindia"
+
+# Replace with trainer-approved values before deployment
+vm_size        = "REPLACE_WITH_APPROVED_VM_SIZE"
+admin_username = "azureuser"
+ssh_public_key = "REPLACE_WITH_SSH_PUBLIC_KEY"
+

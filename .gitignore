@@ -4,20 +4,22 @@
 *.tfstate.*
 *.tfplan
 tfplan
+crash.log
+terraform.rc
+.terraformrc
+
+# Terraform variables
 *.tfvars
 !*.tfvars.example
-
 # Secrets
 .env
 .env.*
 !.env.example
 *.pem
 *.key
-
 # OS and editor
 .DS_Store
 Thumbs.db
 .vscode/
-
 # Logs
 *.log

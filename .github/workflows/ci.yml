@@ -50,3 +50,77 @@ jobs:
       - name: Terraform validate
         working-directory: infra
         run: terraform validate
+
+  package-release:
+    name: Package Website Release
+    runs-on: ubuntu-latest
+    needs:
+      - application-tests
+      - terraform-validation
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create release package
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p staging
+
+          cp -a site/. staging/
+
+          BUILD_ID="${GITHUB_RUN_NUMBER}-${GITHUB_SHA::7}"
+          export BUILD_ID
+
+          node -e '
+            const fs = require("fs");
+            const file = "staging/version.json";
+            const data = JSON.parse(fs.readFileSync(file, "utf8"));
+            data.build = process.env.BUILD_ID;
+            fs.writeFileSync(file, JSON.stringify(data, null, 2) + "\n");
+          '
+
+          cd staging
+          zip -qr "$GITHUB_WORKSPACE/parcelpoint-release.zip" .
+
+          cd "$GITHUB_WORKSPACE"
+          sha256sum parcelpoint-release.zip > parcelpoint-release.zip.sha256
+
+          echo "Release build: $BUILD_ID"
+          echo "Package contents:"
+          unzip -l parcelpoint-release.zip
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: parcelpoint-release
+          path: |
+            parcelpoint-release.zip
+            parcelpoint-release.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  verify-release:
+    name: Verify Release Artifact
+    runs-on: ubuntu-latest
+    needs: package-release
+
+    steps:
+      - name: Download release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: parcelpoint-release
+          path: release
+
+      - name: Verify SHA-256 checksum
+        working-directory: release
+        run: sha256sum -c parcelpoint-release.zip.sha256
+
+      - name: Verify ZIP structure
+        working-directory: release
+        run: |
+          unzip -l parcelpoint-release.zip
+          unzip -Z1 parcelpoint-release.zip | grep -qx "index.html"
+          unzip -Z1 parcelpoint-release.zip | grep -qx "version.json"

@@ -1,20 +1,11 @@
-output "resource_group_name" {
-  description = "Name of the existing Azure Resource Group"
-  value       = data.azurerm_resource_group.existing.name
+output "vm_name" {
+  value = azurerm_linux_virtual_machine.parcelpoint_vm.name
 }
 
-output "virtual_network_name" {
-  description = "Name of the ParcelPoint Virtual Network"
-  value       = azurerm_virtual_network.parcelpoint_vnet.name
+output "vm_public_ip" {
+  value = azurerm_public_ip.parcelpoint_public_ip.ip_address
 }
 
-output "subnet_id" {
-  description = "ID of the ParcelPoint subnet"
-  value       = azurerm_subnet.parcelpoint_subnet.id
+output "vm_private_ip" {
+  value = azurerm_network_interface.parcelpoint_nic.private_ip_address
 }
-
-output "network_security_group_name" {
-  description = "Name of the ParcelPoint Network Security Group"
-  value       = azurerm_network_security_group.parcelpoint_nsg.name
-}
-

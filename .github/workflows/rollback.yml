@@ -36,6 +36,7 @@ jobs:
       - name: Prepare rollback script
         env:
           RELEASE_ID: ${{ inputs.release_id }}
+          RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
 
@@ -54,17 +55,19 @@ jobs:
 
           cat > rollback.sh <<SCRIPT
           #!/bin/bash
-          set -euo pipefail
+          set -Eeuo pipefail
 
           RELEASE_ID="$RELEASE_ID"
           EXPECTED_VERSION="$EXPECTED_VERSION"
+          RUN_ID="$RUN_ID"
 
           BASE="/var/www/parcelpoint"
-          RELEASE_DIR="\$BASE/releases/\$RELEASE_ID"
+          RELEASE_DIR="\$BASE/releases/\$RELEASE_ID-\$RUN_ID"
           URL="https://jatinparcelpoint.blob.core.windows.net/parcelpoint-releases/releases/\$RELEASE_ID"
 
           echo "Selected release: \$RELEASE_ID"
           echo "Expected version: \$EXPECTED_VERSION"
+          echo "Deployment directory: \$RELEASE_DIR"
 
           test -L "\$BASE/current"
           PREVIOUS="\$(readlink -f "\$BASE/current")"
@@ -118,24 +121,12 @@ jobs:
           mkdir -p "\$BASE/releases"
 
           if [ -e "\$RELEASE_DIR" ] || [ -L "\$RELEASE_DIR" ]; then
-            echo "Checking existing release directory..."
-
-            if [ -L "\$RELEASE_DIR" ] || [ ! -d "\$RELEASE_DIR" ]; then
-              echo "Existing release path is not a normal directory."
-              exit 1
-            fi
-
-            if ! diff -qr extracted "\$RELEASE_DIR"; then
-              echo "Existing release differs from verified artifact."
-              echo "Stopping without modifying the active release."
-              exit 1
-            fi
-
-            echo "Existing release matches verified artifact."
-          else
-            mv extracted "\$RELEASE_DIR"
-            echo "New release directory created."
+            echo "Release directory already exists. Stopping safely."
+            exit 1
           fi
+
+          mv extracted "\$RELEASE_DIR"
+          echo "Verified release copied to unique directory."
 
           ROLLBACK_LINK="\$BASE/current.rollback.\$\$"
           SWITCHED=0

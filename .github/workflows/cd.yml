@@ -1,0 +1,175 @@
+name: ParcelPoint CD
+
+on:
+  workflow_run:
+    workflows: ["ParcelPoint CI"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+
+concurrency:
+  group: parcelpoint-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - name: Checkout CI commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      - name: Download CI release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: parcelpoint-release
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          path: release
+
+      - name: Verify release checksum
+        working-directory: release
+        run: sha256sum -c parcelpoint-release.zip.sha256
+
+      - name: Verify release contents
+        working-directory: release
+        run: |
+          set -euo pipefail
+          unzip -Z1 parcelpoint-release.zip | grep -Fx 'index.html'
+          unzip -Z1 parcelpoint-release.zip | grep -Fx 'version.json'
+          unzip -Z1 parcelpoint-release.zip | grep -Fx 'health.json'
+
+      - name: Azure OIDC login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Ensure private release container exists
+        run: |
+          az storage container create \
+            --account-name jatinparcelpoint \
+            --name parcelpoint-releases \
+            --auth-mode login \
+            --public-access off
+
+      - name: Upload release ZIP and checksum
+        env:
+          RELEASE_ID: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+
+          az storage blob upload \
+            --account-name jatinparcelpoint \
+            --container-name parcelpoint-releases \
+            --name "releases/${RELEASE_ID}/parcelpoint-release.zip" \
+            --file release/parcelpoint-release.zip \
+            --auth-mode login \
+            --overwrite true
+
+          az storage blob upload \
+            --account-name jatinparcelpoint \
+            --container-name parcelpoint-releases \
+            --name "releases/${RELEASE_ID}/parcelpoint-release.zip.sha256" \
+            --file release/parcelpoint-release.zip.sha256 \
+            --auth-mode login \
+            --overwrite true
+
+      - name: Prepare VM deployment script
+        env:
+          RELEASE_ID: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+
+          # Commit SHA is embedded safely as a shell assignment.
+          printf 'RELEASE_ID=%q\n' "$RELEASE_ID" > deploy.sh
+
+          cat >> deploy.sh <<'SCRIPT'
+          set -euo pipefail
+
+          BASE="/var/www/parcelpoint"
+          RELEASE_DIR="$BASE/releases/$RELEASE_ID"
+          URL="https://jatinparcelpoint.blob.core.windows.net/parcelpoint-releases/releases/$RELEASE_ID"
+
+          apt-get update
+          apt-get install -y curl unzip
+
+          if ! command -v azcopy >/dev/null 2>&1; then
+            curl -fsSL https://aka.ms/downloadazcopy-v10-linux -o /tmp/azcopy.zip
+            mkdir -p /tmp/azcopy
+            unzip -oq /tmp/azcopy.zip -d /tmp/azcopy
+            install -m 0755 \
+              "$(find /tmp/azcopy -type f -name azcopy | head -1)" \
+              /usr/local/bin/azcopy
+          fi
+
+          azcopy login --identity \
+            --identity-client-id "15ba36cf-c17a-446d-a147-fbb9da25dced"
+
+          mkdir -p "$BASE/releases" "$RELEASE_DIR"
+          cd "$RELEASE_DIR"
+
+          azcopy copy "$URL/parcelpoint-release.zip" .
+          azcopy copy "$URL/parcelpoint-release.zip.sha256" .
+
+          sha256sum -c parcelpoint-release.zip.sha256
+
+          mkdir -p extracted
+          unzip -oq parcelpoint-release.zip -d extracted
+
+          test -f extracted/index.html
+          test -f extracted/version.json
+          test -f extracted/health.json
+
+          # Remember the currently active release for rollback.
+          PREVIOUS="$(readlink "$BASE/current" || true)"
+
+          # Move verified files into this release directory.
+          cp -a extracted/. "$RELEASE_DIR/"
+          rm -rf extracted
+
+          # Atomically switch the current symlink.
+          ln -s "$RELEASE_DIR" "$BASE/current.new"
+          mv -Tf "$BASE/current.new" "$BASE/current"
+
+          # Smoke test and rollback if it fails.
+          if ! curl -fsS http://127.0.0.1/health.json; then
+            echo "Health check failed; rolling back."
+
+            if [ -n "$PREVIOUS" ]; then
+              ln -s "$PREVIOUS" "$BASE/current.rollback"
+              mv -Tf "$BASE/current.rollback" "$BASE/current"
+            else
+              rm -f "$BASE/current"
+            fi
+
+            exit 1
+          fi
+
+          curl -fsS http://127.0.0.1/version.json
+
+          echo "ParcelPoint deployment successful."
+          SCRIPT
+
+      - name: Deploy release to Azure VM
+        run: |
+          az vm run-command invoke \
+            --resource-group RG-Birlasoft38 \
+            --name vm-parcelpoint-team38 \
+            --command-id RunShellScript \
+            --scripts @deploy.sh

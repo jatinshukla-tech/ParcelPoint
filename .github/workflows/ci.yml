@@ -2,11 +2,9 @@ name: ParcelPoint CI
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   pull_request:
-    branches:
-      - main
+    branches: [main]
 
 permissions:
   contents: read
@@ -20,10 +18,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js
+      - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: '20'
 
       - name: Run application tests
         run: node --test tests/parcels.test.js
@@ -36,76 +34,82 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Terraform
+      - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
 
       - name: Terraform format check
         working-directory: infra
         run: terraform fmt -check -recursive
 
-      - name: Terraform initialize without backend
+      - name: Terraform initialize
         working-directory: infra
-        run: terraform init -backend=false
+        run: terraform init -backend=false -input=false
 
       - name: Terraform validate
         working-directory: infra
         run: terraform validate
 
-  package-release:
-    name: Package Website Release
+  build-release:
+    name: Build Release Artifact
     runs-on: ubuntu-latest
-    needs:
-      - application-tests
-      - terraform-validation
+    needs: [application-tests, terraform-validation]
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
 
       - name: Create release package
         shell: bash
         run: |
           set -euo pipefail
 
-          mkdir -p staging
+          mkdir -p release/package
 
-          cp -a site/. staging/
+          cp -a site/. release/package/
 
           BUILD_ID="${GITHUB_RUN_NUMBER}-${GITHUB_SHA::7}"
-          export BUILD_ID
 
           node -e '
             const fs = require("fs");
-            const file = "staging/version.json";
-            const data = JSON.parse(fs.readFileSync(file, "utf8"));
-            data.build = process.env.BUILD_ID;
-            fs.writeFileSync(file, JSON.stringify(data, null, 2) + "\n");
+            const file = "release/package/version.json";
+            const version = JSON.parse(fs.readFileSync(file, "utf8"));
+            version.build = process.env.BUILD_ID;
+            fs.writeFileSync(file, JSON.stringify(version, null, 2) + "\n");
           '
 
-          cd staging
-          zip -qr "$GITHUB_WORKSPACE/parcelpoint-release.zip" .
+          cd release/package
+          zip -qr ../parcelpoint-release.zip .
+          cd ..
 
-          cd "$GITHUB_WORKSPACE"
           sha256sum parcelpoint-release.zip > parcelpoint-release.zip.sha256
 
-          echo "Release build: $BUILD_ID"
-          echo "Package contents:"
           unzip -l parcelpoint-release.zip
+          test -f package/index.html
+          test -f package/version.json
+          test -f package/health.json
+
+        env:
+          BUILD_ID: ${{ github.run_number }}-${{ github.sha }}
 
       - name: Upload release artifact
         uses: actions/upload-artifact@v4
         with:
           name: parcelpoint-release
           path: |
-            parcelpoint-release.zip
-            parcelpoint-release.zip.sha256
+            release/parcelpoint-release.zip
+            release/parcelpoint-release.zip.sha256
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 30
 
   verify-release:
     name: Verify Release Artifact
     runs-on: ubuntu-latest
-    needs: package-release
+    needs: build-release
 
     steps:
       - name: Download release artifact
@@ -114,13 +118,14 @@ jobs:
           name: parcelpoint-release
           path: release
 
-      - name: Verify SHA-256 checksum
+      - name: Verify checksum
         working-directory: release
         run: sha256sum -c parcelpoint-release.zip.sha256
 
-      - name: Verify ZIP structure
+      - name: Verify ZIP contents
         working-directory: release
         run: |
           unzip -l parcelpoint-release.zip
-          unzip -Z1 parcelpoint-release.zip | grep -qx "index.html"
-          unzip -Z1 parcelpoint-release.zip | grep -qx "version.json"
+          unzip -Z1 parcelpoint-release.zip | grep -Fx 'index.html'
+          unzip -Z1 parcelpoint-release.zip | grep -Fx 'version.json'
+          unzip -Z1 parcelpoint-release.zip | grep -Fx 'health.json'

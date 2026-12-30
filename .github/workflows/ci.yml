@@ -24,7 +24,7 @@ jobs:
           node-version: '20'
 
       - name: Run application tests
-        run: node --test tests/parcels.test.js
+        run: node --test tests/*.test.js
 
   terraform-validation:
     name: Terraform Validation

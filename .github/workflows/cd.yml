@@ -1,3 +1,4 @@
+
 name: ParcelPoint CD
 
 on:
@@ -48,7 +49,7 @@ jobs:
       - name: Verify release contents
         working-directory: release
         run: |
-          set -eu
+          set -euo pipefail
           unzip -Z1 parcelpoint-release.zip | grep -Fx 'index.html'
           unzip -Z1 parcelpoint-release.zip | grep -Fx 'version.json'
           unzip -Z1 parcelpoint-release.zip | grep -Fx 'health.json'
@@ -96,7 +97,6 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Commit SHA is embedded safely as a shell assignment.
           printf 'RELEASE_ID=%q\n' "$RELEASE_ID" > deploy.sh
 
           cat >> deploy.sh <<'SCRIPT'
@@ -110,12 +110,13 @@ jobs:
           apt-get install -y curl unzip
 
           if ! command -v azcopy >/dev/null 2>&1; then
-            curl -fsSL https://aka.ms/downloadazcopy-v10-linux -o /tmp/azcopy.zip
+            curl -fsSL https://aka.ms/downloadazcopy-v10-linux -o /tmp/azcopy.tar.gz
             mkdir -p /tmp/azcopy
-            unzip -oq /tmp/azcopy.zip -d /tmp/azcopy
-            install -m 0755 \
-              "$(find /tmp/azcopy -type f -name azcopy | head -1)" \
-              /usr/local/bin/azcopy
+            tar -xzf /tmp/azcopy.tar.gz -C /tmp/azcopy
+
+            AZCOPY_BIN="$(find /tmp/azcopy -type f -name azcopy | head -1)"
+            test -n "$AZCOPY_BIN"
+            install -m 0755 "$AZCOPY_BIN" /usr/local/bin/azcopy
           fi
 
           azcopy login --identity \
@@ -136,18 +137,14 @@ jobs:
           test -f extracted/version.json
           test -f extracted/health.json
 
-          # Remember the currently active release for rollback.
           PREVIOUS="$(readlink "$BASE/current" || true)"
 
-          # Move verified files into this release directory.
           cp -a extracted/. "$RELEASE_DIR/"
           rm -rf extracted
 
-          # Atomically switch the current symlink.
           ln -s "$RELEASE_DIR" "$BASE/current.new"
           mv -Tf "$BASE/current.new" "$BASE/current"
 
-          # Smoke test and rollback if it fails.
           if ! curl -fsS http://127.0.0.1/health.json; then
             echo "Health check failed; rolling back."
 
@@ -161,6 +158,7 @@ jobs:
             exit 1
           fi
 
+          echo "Deployed version:"
           curl -fsS http://127.0.0.1/version.json
 
           echo "ParcelPoint deployment successful."
@@ -168,6 +166,8 @@ jobs:
 
       - name: Deploy release to Azure VM
         run: |
+          set -euo pipefail
+
           az vm run-command invoke \
             --resource-group RG-Birlasoft38 \
             --name vm-parcelpoint-team38 \

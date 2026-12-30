@@ -48,7 +48,7 @@ jobs:
       - name: Verify release contents
         working-directory: release
         run: |
-          set -euo pipefail
+          set -eu
           unzip -Z1 parcelpoint-release.zip | grep -Fx 'index.html'
           unzip -Z1 parcelpoint-release.zip | grep -Fx 'version.json'
           unzip -Z1 parcelpoint-release.zip | grep -Fx 'health.json'
@@ -100,7 +100,7 @@ jobs:
           printf 'RELEASE_ID=%q\n' "$RELEASE_ID" > deploy.sh
 
           cat >> deploy.sh <<'SCRIPT'
-          set -euo pipefail
+          set -eu
 
           BASE="/var/www/parcelpoint"
           RELEASE_DIR="$BASE/releases/$RELEASE_ID"

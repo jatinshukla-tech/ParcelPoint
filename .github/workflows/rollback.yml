@@ -1,0 +1,199 @@
+
+name: ParcelPoint Manual Rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_id:
+        description: "Select the verified release"
+        required: true
+        type: choice
+        options:
+          - c688502679e27402814c0312298547fe5c8c58d4
+          - bb325e19879adce2fd5fb9906a02d7e45310d589
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: parcelpoint-production
+  cancel-in-progress: false
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - name: Azure OIDC login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Prepare rollback script
+        env:
+          RELEASE_ID: ${{ inputs.release_id }}
+        run: |
+          set -euo pipefail
+
+          case "$RELEASE_ID" in
+            c688502679e27402814c0312298547fe5c8c58d4)
+              EXPECTED_VERSION="1.0.0"
+              ;;
+            bb325e19879adce2fd5fb9906a02d7e45310d589)
+              EXPECTED_VERSION="2.0.0"
+              ;;
+            *)
+              echo "Unapproved release ID"
+              exit 1
+              ;;
+          esac
+
+          cat > rollback.sh <<SCRIPT
+          #!/bin/bash
+          set -euo pipefail
+
+          RELEASE_ID="$RELEASE_ID"
+          EXPECTED_VERSION="$EXPECTED_VERSION"
+
+          BASE="/var/www/parcelpoint"
+          RELEASE_DIR="\$BASE/releases/\$RELEASE_ID"
+          URL="https://jatinparcelpoint.blob.core.windows.net/parcelpoint-releases/releases/\$RELEASE_ID"
+
+          echo "Selected release: \$RELEASE_ID"
+          echo "Expected version: \$EXPECTED_VERSION"
+
+          test -L "\$BASE/current"
+          PREVIOUS="\$(readlink -f "\$BASE/current")"
+          test -d "\$PREVIOUS"
+
+          apt-get update
+          apt-get install -y curl unzip
+
+          if ! command -v azcopy >/dev/null 2>&1; then
+            curl -fsSL https://aka.ms/downloadazcopy-v10-linux -o /tmp/azcopy.tar.gz
+            mkdir -p /tmp/azcopy
+            tar -xzf /tmp/azcopy.tar.gz -C /tmp/azcopy
+
+            AZCOPY_BIN="\$(find /tmp/azcopy -type f -name azcopy | head -1)"
+            test -n "\$AZCOPY_BIN"
+            install -m 0755 "\$AZCOPY_BIN" /usr/local/bin/azcopy
+          fi
+
+          azcopy login --identity \
+            --identity-client-id "15ba36cf-c17a-446d-a147-fbb9da25dced"
+
+          STAGING="\$(mktemp -d)"
+          trap 'rm -rf "\$STAGING"' EXIT
+
+          cd "\$STAGING"
+
+          echo "Downloading selected release..."
+
+          azcopy copy "\$URL/parcelpoint-release.zip" .
+          azcopy copy "\$URL/parcelpoint-release.zip.sha256" .
+
+          echo "Verifying SHA256 checksum..."
+          sha256sum -c parcelpoint-release.zip.sha256
+
+          mkdir extracted
+          unzip -oq parcelpoint-release.zip -d extracted
+
+          test -f extracted/index.html
+          test -f extracted/version.json
+          test -f extracted/health.json
+
+          ACTUAL_VERSION="\$(grep -o '"version"[[:space:]]*:[[:space:]]*"[^"]*"' extracted/version.json | cut -d '"' -f 4)"
+
+          if [ "\$ACTUAL_VERSION" != "\$EXPECTED_VERSION" ]; then
+            echo "Artifact version mismatch."
+            exit 1
+          fi
+
+          echo "Artifact version verified: \$ACTUAL_VERSION"
+
+          mkdir -p "\$BASE/releases"
+
+          if [ -e "\$RELEASE_DIR" ] || [ -L "\$RELEASE_DIR" ]; then
+            echo "Checking existing release directory..."
+
+            if [ -L "\$RELEASE_DIR" ] || [ ! -d "\$RELEASE_DIR" ]; then
+              echo "Existing release path is not a normal directory."
+              exit 1
+            fi
+
+            if ! diff -qr extracted "\$RELEASE_DIR"; then
+              echo "Existing release differs from verified artifact."
+              echo "Stopping without modifying the active release."
+              exit 1
+            fi
+
+            echo "Existing release matches verified artifact."
+          else
+            mv extracted "\$RELEASE_DIR"
+            echo "New release directory created."
+          fi
+
+          ROLLBACK_LINK="\$BASE/current.rollback.\$\$"
+          SWITCHED=0
+
+          restore_previous() {
+            trap - ERR
+
+            if [ "\$SWITCHED" -eq 1 ]; then
+              echo "Restoring previous release..."
+
+              ln -s "\$PREVIOUS" "\$ROLLBACK_LINK"
+              mv -Tf "\$ROLLBACK_LINK" "\$BASE/current"
+
+              SWITCHED=0
+              echo "Previous release restored."
+            fi
+          }
+
+          trap 'restore_previous' ERR
+
+          echo "Switching active release..."
+
+          ln -s "\$RELEASE_DIR" "\$ROLLBACK_LINK"
+          mv -Tf "\$ROLLBACK_LINK" "\$BASE/current"
+          SWITCHED=1
+
+          echo "Checking application health..."
+
+          if ! curl -fsS http://127.0.0.1/health.json; then
+            echo "Health check failed."
+            restore_previous
+            exit 1
+          fi
+
+          DEPLOYED_VERSION="\$(grep -o '"version"[[:space:]]*:[[:space:]]*"[^"]*"' "\$BASE/current/version.json" | cut -d '"' -f 4)"
+
+          if [ "\$DEPLOYED_VERSION" != "\$EXPECTED_VERSION" ]; then
+            echo "Version verification failed."
+            restore_previous
+            exit 1
+          fi
+
+          trap - ERR
+
+          echo
+          echo "Active release verified:"
+          curl -fsS http://127.0.0.1/version.json
+
+          echo
+          echo "Rollback/redeployment successful."
+          SCRIPT
+
+      - name: Apply selected release on Azure VM
+        run: |
+          set -euo pipefail
+
+          az vm run-command invoke \
+            --resource-group RG-Birlasoft38 \
+            --name vm-parcelpoint-team38 \
+            --command-id RunShellScript \
+            --scripts @rollback.sh
